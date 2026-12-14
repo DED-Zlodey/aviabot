@@ -52,6 +52,9 @@ async fn run() -> Result<()> {
     // Shared TS3 client list cache (populated from DB + runtime events).
     let client_list = Arc::new(Ts3ClientList::new());
 
+    // Готовые PCM-объявления передаются микшеру через ограниченную очередь.
+    let (announcement_tx, announcement_rx) = crossbeam::channel::bounded(8);
+
     // Seed client list from PostgreSQL if enabled.
     if cfg.db.enabled {
         match db::connect(&cfg.db.url).await {
@@ -100,13 +103,25 @@ async fn run() -> Result<()> {
         }
     });
 
+    // Start RabbitMQ announcement consumer (localized MP3 files).
+    let rabbit_announcements = rabbitmq::RabbitMqAnnouncementConsumer::new(
+        cfg.rabbitmq.clone(),
+        announcement_tx,
+    );
+    let rabbit_announcements_task = tokio::spawn(async move {
+        if let Err(e) = rabbit_announcements.run().await {
+            error!("RabbitMQ announcement consumer error: {:?}", e);
+        }
+    });
+
     // Start TS3 client (blocks until shutdown)
     let ts3 = ts3_client::Ts3Client::new(cfg.ts3, cfg.relay, cfg.audio, position_service);
-    let ts3_result = ts3.run(client_list).await;
+    let ts3_result = ts3.run(client_list, announcement_rx).await;
 
     // Shutdown
     rabbit_task.abort();
     rabbit_ts3_task.abort();
+    rabbit_announcements_task.abort();
     ts3_result?;
     Ok(())
 }

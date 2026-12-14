@@ -7,6 +7,9 @@ edition = "2021"
 tsclientlib = { git = "https://github.com/ReSpeak/tsclientlib.git", features = ["audio"] }
 tsproto-packets = { git = "https://github.com/ReSpeak/tsclientlib.git" }
 opus = "0.3"
+base64 = "0.22"
+symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
+rubato = "0.16"
 
 futures = "0.3"
 

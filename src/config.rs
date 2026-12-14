@@ -39,6 +39,15 @@ pub struct RabbitMqConfig {
     /// Exchange that publishes TS3 events (consumer will bind the queue to it).
     #[serde(default)]
     pub ts3_events_exchange: Option<String>,
+    /// Очередь локализованных MP3-объявлений.
+    #[serde(default)]
+    pub announcements_queue: Option<String>,
+    /// Topic-exchange, в который публикуются объявления.
+    #[serde(default)]
+    pub announcements_exchange: Option<String>,
+    /// Routing key объявлений; по умолчанию совпадает с именем очереди.
+    #[serde(default)]
+    pub announcements_routing_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

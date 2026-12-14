@@ -11,8 +11,9 @@ use tracing::{debug, error, info, trace, warn};
 use crate::position::{PlayerPosition, PositionSnapshot};
 
 use super::{
+    announcement::{Announcement, AudioLocale},
     decoder::OpusDecoder,
-    effects::{Agc, Biquad, RadioNoise, SidetoneGenerator, SoftClip},
+    effects::{Agc, RadioProcessor, SidetoneGenerator},
     encoder::OpusEncoder,
     FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE,
 };
@@ -59,6 +60,53 @@ impl Speaker {
     }
 }
 
+struct AnnouncementTrack {
+    frames: Vec<[i16; FRAME_SAMPLES]>,
+    next_frame: usize,
+    agc: Agc,
+    radio: RadioProcessor,
+}
+
+impl AnnouncementTrack {
+    fn new(frames: Vec<[i16; FRAME_SAMPLES]>) -> Self {
+        Self {
+            frames,
+            next_frame: 0,
+            agc: Agc::default(),
+            radio: RadioProcessor::default(),
+        }
+    }
+
+    fn next_frame(&mut self) -> Option<[i16; FRAME_SAMPLES]> {
+        let mut frame = self.frames.get(self.next_frame).copied()?;
+        self.next_frame += 1;
+        self.agc.process(&mut frame);
+        Some(frame)
+    }
+}
+
+struct ActiveAnnouncement {
+    country: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    ru: Option<AnnouncementTrack>,
+    en: Option<AnnouncementTrack>,
+}
+
+impl From<Announcement> for ActiveAnnouncement {
+    fn from(announcement: Announcement) -> Self {
+        Self {
+            country: announcement.country,
+            x: announcement.x,
+            y: announcement.y,
+            z: announcement.z,
+            ru: announcement.ru.map(AnnouncementTrack::new),
+            en: announcement.en.map(AnnouncementTrack::new),
+        }
+    }
+}
+
 pub struct Mixer {
     handle: Option<JoinHandle<()>>,
 }
@@ -68,11 +116,12 @@ impl Mixer {
         input_rx: Receiver<MixerInput>,
         output_tx: Sender<MixerOutput>,
         routing_rx: Receiver<RoutingSnapshot>,
+        announcement_rx: Receiver<Announcement>,
     ) -> anyhow::Result<Self> {
         let handle = thread::Builder::new()
             .name("audio-mixer".into())
             .spawn(move || {
-                if let Err(e) = mixer_loop(input_rx, output_tx, routing_rx) {
+                if let Err(e) = mixer_loop(input_rx, output_tx, routing_rx, announcement_rx) {
                     error!("Mixer loop crashed: {:?}", e);
                 }
             })?;
@@ -93,6 +142,7 @@ fn mixer_loop(
     input_rx: Receiver<MixerInput>,
     output_tx: Sender<MixerOutput>,
     routing_rx: Receiver<RoutingSnapshot>,
+    announcement_rx: Receiver<Announcement>,
 ) -> anyhow::Result<()> {
     // Set realtime priority on Windows
     #[cfg(target_os = "windows")]
@@ -108,16 +158,11 @@ fn mixer_loop(
     let mut speakers: FxHashMap<u16, Speaker> = FxHashMap::default();
     let mut encoder = OpusEncoder::new()?;
     let mut mix_buf = [0i16; FRAME_SAMPLES];
-    let mut fx_buf = [0.0f32; FRAME_SAMPLES];
-    let mut enc_buf = [0i16; FRAME_SAMPLES];
     let mut tick_count = 0usize;
 
-    // Voice band-pass: 300 Hz high-pass, 3400 Hz low-pass
-    let mut voice_hp = Biquad::new_highpass(SAMPLE_RATE as f32, 300.0);
-    let mut voice_lp = Biquad::new_lowpass(SAMPLE_RATE as f32, 3400.0);
-
-    let mut soft_clip = SoftClip::default();
-    let mut radio_noise = RadioNoise::new(SAMPLE_RATE as f32);
+    let mut voice_radio = RadioProcessor::default();
+    let mut current_announcement: Option<ActiveAnnouncement> = None;
+    let mut announcement_input_closed = false;
 
     // Current routing state
     let mut routing: Option<RoutingSnapshot> = None;
@@ -143,6 +188,25 @@ fn mixer_loop(
                 .map(|(uid, &cid)| (cid, uid.clone()))
                 .collect();
             routing = Some(new_routing);
+        }
+
+        // Новое объявление начинается только после завершения предыдущего.
+        if current_announcement.is_none() && !announcement_input_closed {
+            match announcement_rx.try_recv() {
+                Ok(announcement) => {
+                    info!(
+                        "Announcement playback started: country={}, has_ru={}, has_en={}",
+                        announcement.country,
+                        announcement.ru.is_some(),
+                        announcement.en.is_some()
+                    );
+                    current_announcement = Some(announcement.into());
+                }
+                Err(crossbeam::channel::TryRecvError::Empty) => {}
+                Err(crossbeam::channel::TryRecvError::Disconnected) => {
+                    announcement_input_closed = true;
+                }
+            }
         }
 
         // 1. Drain incoming packets
@@ -222,37 +286,10 @@ fn mixer_loop(
         }
 
         // 3. Effects on mix
-        let radio_active = active_speakers > 0 || radio_noise.is_active();
-        if radio_active {
-            let output_gain = routing.as_ref().map(|r| r.output_gain).unwrap_or(1.0);
-            let effects_enabled = routing.as_ref().map(|r| r.radio_effects_enabled).unwrap_or(false);
-
-            // Convert mix to normalized f32 for effects
-            for i in 0..FRAME_SAMPLES {
-                fx_buf[i] = mix_buf[i] as f32 / 32768.0;
-            }
-
-            // Band-pass filter (300-3400 Hz) — always applied
-            voice_hp.process_frame(&mut fx_buf);
-            voice_lp.process_frame(&mut fx_buf);
-
-            if effects_enabled {
-                // Soft clip
-                soft_clip.process(&mut fx_buf);
-                // Radio noise + squelch tail
-                radio_noise.process(&mut fx_buf, active_speakers > 0);
-            }
-
-            // Apply output gain and clamp to [-1, 1]
-            for s in &mut fx_buf {
-                *s = (*s * output_gain).clamp(-1.0, 1.0);
-            }
-
-            // Convert back to i16 for opus encoder
-            for i in 0..FRAME_SAMPLES {
-                enc_buf[i] = (fx_buf[i] * 32767.0) as i16;
-            }
-
+        let had_audio = active_speakers > 0;
+        let output_gain = routing.as_ref().map(|r| r.output_gain).unwrap_or(1.0);
+        let effects_enabled = routing.as_ref().map(|r| r.radio_effects_enabled).unwrap_or(false);
+        if voice_radio.process(&mut mix_buf, had_audio, effects_enabled, output_gain) {
             // 4. Determine recipients (only non-speaking listeners receive the mix)
             let recipients = if let Some(ref routing) = routing {
                 compute_recipients(&active_speaker_uids, &active_set, routing)
@@ -263,11 +300,26 @@ fn mixer_loop(
 
             if !recipients.is_empty() {
                 trace!("Sending mix to {:?} (active speakers: {})", recipients, active_speakers);
-                if let Some(encoded) = encoder.encode(&enc_buf) {
+                if let Some(encoded) = encoder.encode(&mix_buf) {
                     if output_tx.try_send((encoded.to_vec(), recipients)).is_err() {
                         trace!("Mixer output channel full, dropping frame");
                     }
                 }
+            }
+        }
+
+        // Локализованные объявления не входят в общий микс: у каждой дорожки
+        // свой список получателей и своё состояние радиоэффектов.
+        if let Some(playback) = current_announcement.as_mut() {
+            pump_announcement(
+                playback,
+                routing.as_ref(),
+                &mut encoder,
+                &output_tx,
+            );
+            if playback.ru.is_none() && playback.en.is_none() {
+                current_announcement = None;
+                info!("Announcement playback finished");
             }
         }
 
@@ -352,6 +404,122 @@ fn mixer_loop(
             }
         }
     }
+}
+
+fn pump_announcement(
+    playback: &mut ActiveAnnouncement,
+    routing: Option<&RoutingSnapshot>,
+    encoder: &mut OpusEncoder,
+    output_tx: &Sender<MixerOutput>,
+) {
+    let effects_enabled = routing.map(|r| r.radio_effects_enabled).unwrap_or(false);
+    let output_gain = routing.map(|r| r.output_gain).unwrap_or(1.0);
+    let country = playback.country;
+    let (x, y, z) = (playback.x, playback.y, playback.z);
+
+    pump_announcement_track(
+        &mut playback.ru,
+        AudioLocale::Ru,
+        country,
+        x,
+        y,
+        z,
+        routing,
+        effects_enabled,
+        output_gain,
+        encoder,
+        output_tx,
+    );
+    pump_announcement_track(
+        &mut playback.en,
+        AudioLocale::En,
+        country,
+        x,
+        y,
+        z,
+        routing,
+        effects_enabled,
+        output_gain,
+        encoder,
+        output_tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump_announcement_track(
+    track_slot: &mut Option<AnnouncementTrack>,
+    locale: AudioLocale,
+    country: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    routing: Option<&RoutingSnapshot>,
+    effects_enabled: bool,
+    output_gain: f32,
+    encoder: &mut OpusEncoder,
+    output_tx: &Sender<MixerOutput>,
+) {
+    let Some(track) = track_slot.as_mut() else {
+        return;
+    };
+
+    let (mut frame, had_audio) = match track.next_frame() {
+        Some(frame) => (frame, true),
+        None => ([0i16; FRAME_SAMPLES], false),
+    };
+    let produced = track
+        .radio
+        .process(&mut frame, had_audio, effects_enabled, output_gain);
+
+    if produced {
+        let recipients = routing
+            .map(|routing| {
+                compute_announcement_recipients(country, x, y, z, locale, routing)
+            })
+            .unwrap_or_default();
+        if !recipients.is_empty() {
+            if let Some(encoded) = encoder.encode(&frame) {
+                if output_tx.try_send((encoded.to_vec(), recipients)).is_err() {
+                    trace!(
+                        "Mixer output channel full, dropping {} announcement frame",
+                        locale.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    if !had_audio && !produced {
+        *track_slot = None;
+    }
+}
+
+/// Возвращает активных игроков целевой коалиции в радиусе с нужной локалью.
+fn compute_announcement_recipients(
+    country: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    locale: AudioLocale,
+    routing: &RoutingSnapshot,
+) -> Vec<u16> {
+    let mut recipient_set = HashSet::new();
+    for candidate in routing
+        .positions
+        .in_sphere(country, x, y, z, routing.max_distance)
+        .filter(|candidate| candidate.locale.as_deref() == Some(locale.as_str()))
+    {
+        let Some(uid) = candidate.team_speak_id.as_deref() else {
+            continue;
+        };
+        if let Some(client_id) = routing.uid_to_client_id.get(uid) {
+            recipient_set.insert(*client_id);
+        }
+    }
+
+    let mut recipients: Vec<u16> = recipient_set.into_iter().collect();
+    recipients.sort_unstable();
+    recipients
 }
 
 /// Compute whisper recipients based on positions and coalition.
@@ -447,4 +615,175 @@ fn compute_recipients(
     let recipients: Vec<u16> = recipient_set.into_iter().collect();
     trace!("compute_recipients result: {:?}", recipients);
     recipients
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::position::PlayerState;
+
+    fn add_player(
+        snapshot: &mut PositionSnapshot,
+        uid: &str,
+        country: i32,
+        state: PlayerState,
+        x: f64,
+        y: f64,
+        z: f64,
+        locale: Option<&str>,
+    ) {
+        let position = PlayerPosition {
+            country,
+            team_speak_id: Some(uid.into()),
+            locale: locale.map(str::to_owned),
+            x,
+            y,
+            z,
+            state,
+            ..Default::default()
+        };
+        let dictionary = match (country, state) {
+            (101, PlayerState::Active) => &mut snapshot.active_allies,
+            (201, PlayerState::Active) => &mut snapshot.active_axis,
+            (101, PlayerState::Lobby) => &mut snapshot.lobby_allies,
+            (201, PlayerState::Lobby) => &mut snapshot.lobby_axis,
+            _ => unreachable!(),
+        };
+        dictionary.insert(uid.into(), position);
+    }
+
+    fn announcement_routing() -> RoutingSnapshot {
+        let mut positions = PositionSnapshot::default();
+        add_player(
+            &mut positions,
+            "ru-near",
+            101,
+            PlayerState::Active,
+            100.0,
+            100.0,
+            100.0,
+            Some("ru"),
+        );
+        add_player(
+            &mut positions,
+            "en-near",
+            101,
+            PlayerState::Active,
+            100.0,
+            100.0,
+            100.0,
+            Some("en"),
+        );
+        // Ровно 100 метров по 3D-диагонали: граница радиуса включается.
+        add_player(
+            &mut positions,
+            "ru-edge",
+            101,
+            PlayerState::Active,
+            160.0,
+            180.0,
+            100.0,
+            Some("ru"),
+        );
+        add_player(
+            &mut positions,
+            "ru-far",
+            101,
+            PlayerState::Active,
+            160.0,
+            180.0,
+            101.0,
+            Some("ru"),
+        );
+        add_player(
+            &mut positions,
+            "ru-axis",
+            201,
+            PlayerState::Active,
+            100.0,
+            100.0,
+            100.0,
+            Some("ru"),
+        );
+        add_player(
+            &mut positions,
+            "ru-lobby",
+            101,
+            PlayerState::Lobby,
+            100.0,
+            100.0,
+            100.0,
+            Some("ru"),
+        );
+        add_player(
+            &mut positions,
+            "unknown-locale",
+            101,
+            PlayerState::Active,
+            100.0,
+            100.0,
+            100.0,
+            None,
+        );
+
+        let uid_to_client_id = [
+            ("ru-near".into(), 1),
+            ("en-near".into(), 2),
+            ("ru-edge".into(), 3),
+            ("ru-far".into(), 4),
+            ("ru-axis".into(), 5),
+            ("ru-lobby".into(), 6),
+            ("unknown-locale".into(), 7),
+        ]
+        .into_iter()
+        .collect();
+
+        RoutingSnapshot {
+            uid_to_client_id,
+            positions,
+            max_distance: 100.0,
+            coalition_check: true,
+            radio_effects_enabled: true,
+            output_gain: 5.0,
+            force_whisper_client_id: None,
+        }
+    }
+
+    #[test]
+    fn announcement_recipients_respect_locale_distance_and_target_country() {
+        let routing = announcement_routing();
+        let ru = compute_announcement_recipients(
+            101,
+            100.0,
+            100.0,
+            100.0,
+            AudioLocale::Ru,
+            &routing,
+        );
+        assert_eq!(ru, vec![1, 3]);
+
+        let en = compute_announcement_recipients(
+            101,
+            100.0,
+            100.0,
+            100.0,
+            AudioLocale::En,
+            &routing,
+        );
+        assert_eq!(en, vec![2]);
+    }
+
+    #[test]
+    fn announcement_for_axis_does_not_reach_allies() {
+        let routing = announcement_routing();
+        let recipients = compute_announcement_recipients(
+            201,
+            100.0,
+            100.0,
+            100.0,
+            AudioLocale::Ru,
+            &routing,
+        );
+        assert_eq!(recipients, vec![5]);
+    }
 }

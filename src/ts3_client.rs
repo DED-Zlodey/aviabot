@@ -11,6 +11,7 @@ use tsclientlib::{Connection, DisconnectOptions, Identity, InMessage, StreamItem
 
 use tsproto_packets::packets::{AudioData, CodecType, OutAudio};
 
+use crate::audio::announcement::Announcement;
 use crate::audio::mixer::{Mixer, MixerInput, MixerOutput, RoutingSnapshot};
 use crate::config::{AudioConfig, RelayConfig, Ts3Config};
 use crate::position::PlayerPositionService;
@@ -29,7 +30,11 @@ impl Ts3Client {
         Self { config, relay, audio, position_service }
     }
 
-    pub async fn run(&self, client_list: Arc<Ts3ClientList>) -> Result<()> {
+    pub async fn run(
+        &self,
+        client_list: Arc<Ts3ClientList>,
+        announcement_rx: Receiver<Announcement>,
+    ) -> Result<()> {
         // Channels between TS3 client and audio mixer
         let (mixer_input_tx, mixer_input_rx): (Sender<MixerInput>, Receiver<MixerInput>) =
             bounded(4096);
@@ -38,7 +43,7 @@ impl Ts3Client {
         let (routing_tx, routing_rx): (Sender<RoutingSnapshot>, Receiver<RoutingSnapshot>) =
             bounded(2);
 
-        let mut mixer = Mixer::start(mixer_input_rx, mixer_output_tx, routing_rx)
+        let mut mixer = Mixer::start(mixer_input_rx, mixer_output_tx, routing_rx, announcement_rx)
             .context("Failed to start audio mixer")?;
 
         // Start synthetic load test if configured
