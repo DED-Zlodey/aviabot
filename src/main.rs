@@ -8,46 +8,85 @@ mod test_load;
 mod ts3_client;
 mod ts3_client_list;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
-use tracing::{error, info, warn};
+use crate::seq_logger::SeqLayer;
 use crate::ts3_client_list::{Ts3ClientInfo, Ts3ClientList};
+use anyhow::{Context, Result};
+use tracing::{error, info, warn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let seq_layer = SeqLayer::default();
+    init_logging(seq_layer.clone());
 
-    if let Err(e) = run().await {
+    let result = run(seq_layer.clone()).await;
+    if let Err(e) = &result {
         error!("Fatal error: {:#}", e);
+    }
+    seq_layer.flush().await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }
 
+fn init_logging(seq_layer: SeqLayer) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+        .with(seq_layer)
+        .init();
 
-async fn run() -> Result<()> {
-    let cfg = config::Config::load("config.toml")?;
+    std::panic::set_hook(Box::new(|panic| {
+        error!(
+            "Panic: {}\nBacktrace:\n{}",
+            panic,
+            std::backtrace::Backtrace::force_capture()
+        );
+    }));
+}
+
+fn executable_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+async fn run(seq_layer: SeqLayer) -> Result<()> {
+    let config_path = executable_dir().join("config.toml");
+    let mut cfg = config::Config::load(&config_path)
+        .with_context(|| format!("Failed to load configuration from {}", config_path.display()))?;
     info!("Configuration loaded");
 
     let position_service = Arc::new(position::PlayerPositionService::new());
 
     // Optional Seq logger for structured remote logging.
     let seq_logger = if cfg.seq.enabled {
+        let logger = seq_logger::SeqLogger::new(
+            cfg.seq.url.clone(),
+            cfg.seq.api_key.clone(),
+            cfg.seq.application_name.clone(),
+        );
+        seq_layer.set_logger(logger.clone());
         info!(
             "Seq logging enabled at {} (app={})",
             cfg.seq.url, cfg.seq.application_name
         );
-        Some(seq_logger::SeqLogger::new(
-            cfg.seq.url.clone(),
-            cfg.seq.api_key.clone(),
-            cfg.seq.application_name.clone(),
-        ))
+        Some(logger)
     } else {
         info!("Seq logging disabled");
         None
     };
+
+    if cfg.ensure_identity_key(&config_path)? {
+        info!("TS3 identity generated and saved to {}", config_path.display());
+    }
 
     // Shared TS3 client list cache (populated from DB + runtime events).
     let client_list = Arc::new(Ts3ClientList::new());

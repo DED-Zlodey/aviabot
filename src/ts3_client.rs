@@ -164,6 +164,8 @@ impl Ts3Client {
 
         let whisper_id = AtomicU16::new(0);
 
+        let mut task_failure = None;
+
         loop {
             tokio::select! {
                 biased;
@@ -171,12 +173,30 @@ impl Ts3Client {
                     info!("Shutdown signal received");
                     break;
                 }
-                _ = &mut event_task => {
-                    warn!("TS3 event task ended");
+                result = &mut event_task => {
+                    match result {
+                        Ok(()) => {
+                            error!("TS3 event task ended unexpectedly");
+                            task_failure = Some(anyhow::anyhow!("TS3 event task ended unexpectedly"));
+                        }
+                        Err(e) => {
+                            error!("TS3 event task failed: {:?}", e);
+                            task_failure = Some(anyhow::anyhow!("TS3 event task failed: {}", e));
+                        }
+                    }
                     break;
                 }
-                _ = &mut routing_task => {
-                    warn!("Routing task ended");
+                result = &mut routing_task => {
+                    match result {
+                        Ok(()) => {
+                            error!("Routing task ended unexpectedly");
+                            task_failure = Some(anyhow::anyhow!("Routing task ended unexpectedly"));
+                        }
+                        Err(e) => {
+                            error!("Routing task failed: {:?}", e);
+                            task_failure = Some(anyhow::anyhow!("Routing task failed: {}", e));
+                        }
+                    }
                     break;
                 }
                 Some((opus_data, recipients)) = async_rx.recv() => {
@@ -204,10 +224,23 @@ impl Ts3Client {
         drop(mixer_input_tx);
         mixer.stop();
 
-        let con = Arc::try_unwrap(con).unwrap_or_else(|_| panic!("Connection still has references"));
-        let mut con = con.into_inner();
-        con.disconnect(DisconnectOptions::new())?;
-        info!("Disconnected cleanly");
+        event_task.abort();
+        routing_task.abort();
+
+        match Arc::try_unwrap(con) {
+            Ok(con) => {
+                let mut con = con.into_inner();
+                con.disconnect(DisconnectOptions::new())?;
+                info!("Disconnected cleanly");
+            }
+            Err(_) => {
+                warn!("Connection still has references, skipping graceful disconnect");
+            }
+        }
+
+        if let Some(e) = task_failure {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -238,7 +271,7 @@ impl Ts3Client {
             .try_filter(|e| futures::future::ready(matches!(e, StreamItem::BookEvents(_))))
             .next()
             .await
-            .context("No book events received")?;
+            .context("No book events received")??;
 
         Ok(con)
     }
