@@ -1,11 +1,14 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use crossbeam::channel::{Sender, TrySendError};
 use futures::StreamExt;
-use lapin::{options::*, types::FieldTable, Connection, ConnectionProperties};
+use lapin::{options::*, types::FieldTable, Connection, ConnectionProperties, ExchangeKind};
 use serde::Deserialize;
 use tracing::{error, info, trace, warn};
 
+use crate::audio::announcement::{Announcement, AnnouncementMessage};
 use crate::config::RabbitMqConfig;
 use crate::position::{PlayerPositionService, PlayerSession};
 use crate::seq_logger::{SeqEvent, SeqLogger};
@@ -319,6 +322,182 @@ impl RabbitMqTs3Consumer {
                     other, payload
                 );
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Consumer локализованных MP3-объявлений.
+// ---------------------------------------------------------------------------
+
+pub struct RabbitMqAnnouncementConsumer {
+    config: RabbitMqConfig,
+    announcement_tx: Sender<Announcement>,
+}
+
+impl RabbitMqAnnouncementConsumer {
+    pub fn new(config: RabbitMqConfig, announcement_tx: Sender<Announcement>) -> Self {
+        Self {
+            config,
+            announcement_tx,
+        }
+    }
+
+    pub async fn run(&self) -> Result<()> {
+        let queue = match self.config.announcements_queue.as_deref() {
+            Some(queue) if !queue.is_empty() => queue,
+            _ => {
+                info!("RabbitMQ announcement consumer is disabled (no announcements_queue set)");
+                return Ok(());
+            }
+        };
+        if !self.config.enabled {
+            info!("RabbitMQ announcement consumer is disabled (rabbitmq.enabled = false)");
+            return Ok(());
+        }
+
+        let addr = format!(
+            "amqp://{}:{}@{}:{}",
+            self.config.username, self.config.password, self.config.hostname, self.config.port
+        );
+        let conn = Connection::connect(&addr, ConnectionProperties::default())
+            .await
+            .context("Failed to connect to RabbitMQ (announcements)")?;
+        let channel = conn.create_channel().await?;
+        channel
+            .basic_qos(1, BasicQosOptions::default())
+            .await
+            .context("Failed to set announcement consumer prefetch")?;
+
+        channel
+            .queue_declare(
+                queue,
+                QueueDeclareOptions {
+                    durable: true,
+                    auto_delete: false,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await?;
+
+        if let Some(exchange) = self
+            .config
+            .announcements_exchange
+            .as_deref()
+            .filter(|exchange| !exchange.is_empty())
+        {
+            channel
+                .exchange_declare(
+                    exchange,
+                    ExchangeKind::Topic,
+                    ExchangeDeclareOptions {
+                        durable: true,
+                        ..Default::default()
+                    },
+                    FieldTable::default(),
+                )
+                .await?;
+            let routing_key = self
+                .config
+                .announcements_routing_key
+                .as_deref()
+                .unwrap_or(queue);
+            channel
+                .queue_bind(
+                    queue,
+                    exchange,
+                    routing_key,
+                    QueueBindOptions::default(),
+                    FieldTable::default(),
+                )
+                .await?;
+            info!(
+                "Bound announcement queue '{}' to exchange '{}' with routing key '{}'",
+                queue, exchange, routing_key
+            );
+        }
+
+        let mut consumer = channel
+            .basic_consume(
+                queue,
+                "aviabot_announcement_consumer",
+                BasicConsumeOptions::default(),
+                FieldTable::default(),
+            )
+            .await?;
+        info!("RabbitMQ announcement consumer started on queue '{}'", queue);
+
+        while let Some(delivery) = consumer.next().await {
+            match delivery {
+                Ok(delivery) => {
+                    let payload = String::from_utf8_lossy(&delivery.data);
+                    let message = match serde_json::from_str::<AnnouncementMessage>(&payload) {
+                        Ok(message) => message,
+                        Err(error) => {
+                            warn!("Failed to parse announcement message: {}", error);
+                            if let Err(error) = delivery.ack(BasicAckOptions::default()).await {
+                                error!("Failed to ack invalid announcement: {:?}", error);
+                            }
+                            continue;
+                        }
+                    };
+
+                    let decoded = match tokio::task::spawn_blocking(move || message.into_announcement()).await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            error!("Announcement decoder task failed: {}", error);
+                            if let Err(ack_error) = delivery.ack(BasicAckOptions::default()).await {
+                                error!("Failed to ack announcement after decoder failure: {:?}", ack_error);
+                            }
+                            continue;
+                        }
+                    };
+                    let announcement = match decoded {
+                        Ok(announcement) => announcement,
+                        Err(error) => {
+                            warn!("Invalid announcement: {:#}", error);
+                            if let Err(ack_error) = delivery.ack(BasicAckOptions::default()).await {
+                                error!("Failed to ack invalid announcement: {:?}", ack_error);
+                            }
+                            continue;
+                        }
+                    };
+
+                    info!(
+                        "Announcement decoded: country={}, ru_frames={}, en_frames={}",
+                        announcement.country,
+                        announcement.ru.as_ref().map_or(0, Vec::len),
+                        announcement.en.as_ref().map_or(0, Vec::len)
+                    );
+                    if let Err(error) = self.enqueue(announcement).await {
+                        error!("Announcement playback queue is closed: {:?}", error);
+                        return Err(error);
+                    }
+                    if let Err(error) = delivery.ack(BasicAckOptions::default()).await {
+                        error!("Failed to ack RabbitMQ announcement: {:?}", error);
+                    }
+                }
+                Err(error) => {
+                    error!("RabbitMQ announcement delivery error: {:?}", error);
+                }
+            }
+        }
+
+        warn!("RabbitMQ announcement consumer stream ended");
+        Ok(())
+    }
+
+    /// Передаёт backpressure через RabbitMQ: следующее сообщение не подтверждается,
+    /// пока для текущего не найдётся место в ограниченной очереди воспроизведения.
+    async fn enqueue(&self, mut announcement: Announcement) -> Result<()> {
+        loop {
+            announcement = match self.announcement_tx.try_send(announcement) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(announcement)) => announcement,
+                Err(TrySendError::Disconnected(_)) => bail!("Announcement playback queue disconnected"),
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 }

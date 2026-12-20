@@ -15,6 +15,9 @@ queue = "avia_bot_queue" # очередь IL-2
 exchange = "avia_bot_exchange"
 ts3_events_queue = "ts3_events"   # очередь событий ТимСпика
 ts3_events_exchange = "ts3.events" # exchange откуда читать события ТС
+announcements_queue = "avia_bot_announcements_queue" # очередь локализованных MP3
+announcements_exchange = "avia_bot_announcements_exchange" # topic-exchange объявлений
+announcements_routing_key = "avia_bot_announcements" # routing key объявлений
 
 [relay]
 max_distance = 42000.0

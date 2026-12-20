@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
 
-use super::FRAME_SAMPLES;
+use super::{FRAME_SAMPLES, SAMPLE_RATE};
 
 // ============================================================================
 // Biquad IIR Filter (Direct Form 1, transposed for stability)
@@ -249,6 +249,63 @@ impl RadioNoise {
 
             *s += noise_sample;
         }
+    }
+}
+
+// ============================================================================
+// Общая обработка радиоголоса и MP3-объявлений
+// ============================================================================
+
+pub struct RadioProcessor {
+    voice_hp: Biquad,
+    voice_lp: Biquad,
+    soft_clip: SoftClip,
+    radio_noise: RadioNoise,
+}
+
+impl Default for RadioProcessor {
+    fn default() -> Self {
+        Self {
+            voice_hp: Biquad::new_highpass(SAMPLE_RATE as f32, 300.0),
+            voice_lp: Biquad::new_lowpass(SAMPLE_RATE as f32, 3400.0),
+            soft_clip: SoftClip::default(),
+            radio_noise: RadioNoise::new(SAMPLE_RATE as f32),
+        }
+    }
+}
+
+impl RadioProcessor {
+    /// Обрабатывает кадр теми же эффектами, что и голос игроков.
+    /// Возвращает false, если ни звука, ни squelch-хвоста больше нет.
+    pub fn process(
+        &mut self,
+        pcm: &mut [i16; FRAME_SAMPLES],
+        had_audio: bool,
+        effects_enabled: bool,
+        output_gain: f32,
+    ) -> bool {
+        if !had_audio && !(effects_enabled && self.radio_noise.is_active()) {
+            return false;
+        }
+
+        let mut buffer = [0.0f32; FRAME_SAMPLES];
+        for (target, sample) in buffer.iter_mut().zip(pcm.iter()) {
+            *target = *sample as f32 / 32768.0;
+        }
+
+        // Полосовой фильтр применяется независимо от radio_effects_enabled.
+        self.voice_hp.process_frame(&mut buffer);
+        self.voice_lp.process_frame(&mut buffer);
+
+        if effects_enabled {
+            self.soft_clip.process(&mut buffer);
+            self.radio_noise.process(&mut buffer, had_audio);
+        }
+
+        for (target, sample) in pcm.iter_mut().zip(buffer.iter()) {
+            *target = ((*sample * output_gain).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        }
+        true
     }
 }
 

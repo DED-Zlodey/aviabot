@@ -1,3 +1,4 @@
+pub mod announcement;
 pub mod decoder;
 pub mod effects;
 pub mod encoder;

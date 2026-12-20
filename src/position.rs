@@ -63,6 +63,8 @@ pub struct PlayerPosition {
     /// Coalition: 101 (allies), 201 (axis)
     pub country: i32,
     pub team_speak_id: Option<String>,
+    /// Локаль профиля игрока, полученная из Commander-IL2.
+    pub locale: Option<String>,
     pub x: f64,
     pub y: f64,
     pub z: f64,
@@ -89,6 +91,7 @@ pub struct PlayerSession {
     pub country: i32,
     #[serde(rename = "teamSpeakId")]
     pub team_speak_id: Option<String>,
+    pub locale: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub z: Option<f64>,
@@ -178,6 +181,14 @@ struct Inner {
     active_axis: FxHashMap<String, PlayerPosition>,
 }
 
+fn normalize_locale(locale: Option<&str>) -> Option<String> {
+    match locale.map(str::trim).map(str::to_lowercase).as_deref() {
+        Some("ru") => Some("ru".into()),
+        Some("en") => Some("en".into()),
+        _ => None,
+    }
+}
+
 /// Thread-safe storage for player positions, split by coalition and lobby/active state.
 /// Keys inside each dictionary are TS3 UIDs (teamSpeakId).
 pub struct PlayerPositionService {
@@ -256,6 +267,7 @@ impl PlayerPositionService {
             gamer_name: session.gamer_name.clone(),
             country: session.country,
             team_speak_id: Some(uid),
+            locale: normalize_locale(session.locale.as_deref()),
             x: session.x.unwrap_or(0.0),
             y: session.y.unwrap_or(0.0),
             z: session.z.unwrap_or(0.0),
@@ -325,6 +337,9 @@ impl PlayerPositionService {
             existing.y = session.y.unwrap_or(existing.y);
             existing.z = session.z.unwrap_or(existing.z);
             existing.team_speak_id = Some(uid);
+            if session.locale.is_some() {
+                existing.locale = normalize_locale(session.locale.as_deref());
+            }
             existing.country = session.country;
             existing.gamer_name = session.gamer_name.clone();
             existing.aircraft_type = session.aircraft_type.clone().unwrap_or_default();
@@ -351,5 +366,63 @@ impl PlayerPositionService {
         inner.active_allies.clear();
         inner.active_axis.clear();
         info!("RabbitMQ clear: all players removed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(event: &str, locale: Option<&str>) -> PlayerSession {
+        PlayerSession {
+            event: event.into(),
+            id: 1,
+            gamer_name: "Pilot".into(),
+            country: 101,
+            team_speak_id: Some("pilot-uid".into()),
+            locale: locale.map(str::to_owned),
+            x: Some(100.0),
+            y: Some(200.0),
+            z: Some(300.0),
+            aircraft_type: Some("aircraft".into()),
+            name: Some("Aircraft".into()),
+        }
+    }
+
+    #[test]
+    fn deserializes_locale_from_rabbitmq_session() {
+        let json = r#"{
+            "event":"position","id":1,"gamerName":"Pilot","country":101,
+            "teamSpeakId":"pilot-uid","locale":"ru","x":1.0,"y":2.0,"z":3.0,
+            "type":"aircraft","name":"Aircraft"
+        }"#;
+        let session: PlayerSession = serde_json::from_str(json).unwrap();
+        assert_eq!(session.locale.as_deref(), Some("ru"));
+    }
+
+    #[test]
+    fn stores_normalizes_and_updates_locale() {
+        let service = PlayerPositionService::new();
+        service.handle_session(session("spawn", Some(" RU ")));
+        assert_eq!(
+            service.snapshot().get_by_uid("pilot-uid").unwrap().locale.as_deref(),
+            Some("ru")
+        );
+
+        service.handle_session(session("position", Some("EN")));
+        assert_eq!(
+            service.snapshot().get_by_uid("pilot-uid").unwrap().locale.as_deref(),
+            Some("en")
+        );
+
+        // Отсутствующее поле не стирает уже известную локаль.
+        service.handle_session(session("position", None));
+        assert_eq!(
+            service.snapshot().get_by_uid("pilot-uid").unwrap().locale.as_deref(),
+            Some("en")
+        );
+
+        service.handle_session(session("position", Some("de")));
+        assert_eq!(service.snapshot().get_by_uid("pilot-uid").unwrap().locale, None);
     }
 }
