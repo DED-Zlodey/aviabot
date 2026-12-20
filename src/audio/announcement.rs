@@ -238,21 +238,25 @@ fn resample_mono(samples: Vec<f32>, source_rate: u32) -> Result<Vec<f32>> {
         return Ok(samples);
     }
 
-    const INPUT_CHUNK: usize = 1024;
-
     let mut resampler =
-        FftFixedInOut::<f32>::new(source_rate as usize, SAMPLE_RATE, INPUT_CHUNK, 1)?;
+        FftFixedInOut::<f32>::new(source_rate as usize, SAMPLE_RATE, 1024, 1)?;
     let expected_len = ((samples.len() as u128 * SAMPLE_RATE as u128 + source_rate as u128 - 1)
         / source_rate as u128) as usize;
     let mut output = Vec::with_capacity(expected_len);
 
-    for chunk in samples.chunks(INPUT_CHUNK) {
-        let mut input = chunk.to_vec();
-        if input.len() < INPUT_CHUNK {
-            input.resize(INPUT_CHUNK, 0.0);
+    let mut offset = 0;
+    while offset < samples.len() {
+        // FftFixedInOut требует не исходные 1024, а текущее число входных кадров,
+        // которое для 44 100 → 48 000 может быть равно 1029.
+        let input_frames = resampler.input_frames_next();
+        let end = (offset + input_frames).min(samples.len());
+        let mut input = samples[offset..end].to_vec();
+        if input.len() < input_frames {
+            input.resize(input_frames, 0.0);
         }
         let resampled = resampler.process(&[input], None)?;
         output.extend_from_slice(&resampled[0]);
+        offset = end;
     }
 
     output.truncate(expected_len);

@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use crossbeam::channel::{bounded, Receiver, Sender};
 use futures::stream::{StreamExt, TryStreamExt};
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, trace};
 use tsclientlib::{Connection, DisconnectOptions, Identity, InMessage, StreamItem};
 
 use tsproto_packets::packets::{AudioData, CodecType, OutAudio};
@@ -26,8 +26,18 @@ pub struct Ts3Client {
 }
 
 impl Ts3Client {
-    pub fn new(config: Ts3Config, relay: RelayConfig, audio: AudioConfig, position_service: Arc<PlayerPositionService>) -> Self {
-        Self { config, relay, audio, position_service }
+    pub fn new(
+        config: Ts3Config,
+        relay: RelayConfig,
+        audio: AudioConfig,
+        position_service: Arc<PlayerPositionService>,
+    ) -> Self {
+        Self {
+            config,
+            relay,
+            audio,
+            position_service,
+        }
     }
 
     pub async fn run(
@@ -55,67 +65,8 @@ impl Ts3Client {
             );
         }
 
-        let con = self.connect().await.context("Failed to connect to TS3")?;
+        let mut con = self.connect().await.context("Failed to connect to TS3")?;
         info!("Connected to TS3 server");
-        let con = Arc::new(tokio::sync::Mutex::new(con));
-
-        // Spawn task to read TS3 events. We acquire the lock only for one event at a time
-        // so that other tasks (routing, send_audio) can access the Connection in between.
-        let con_clone = con.clone();
-        let mixer_input_tx_clone = mixer_input_tx.clone();
-        let mut event_task = tokio::spawn(async move {
-            loop {
-                let next_item = {
-                    let mut guard = con_clone.lock().await;
-                    let mut events = guard.events();
-                    let item = events.next().await;
-                    drop(events);
-                    item
-                };
-                match next_item {
-                    Some(Ok(StreamItem::Audio(packet))) => {
-                        let data = packet.data().data();
-                        match data {
-                            AudioData::S2CWhisper { from, data, .. } if !data.is_empty() => {
-                                trace!("Incoming whisper from {} ({} bytes)", from, data.len());
-                                if mixer_input_tx_clone.try_send((*from, data.to_vec())).is_err() {
-                                    trace!("Mixer input full, dropping packet from {}", from);
-                                }
-                            }
-                            AudioData::S2C { from, data, .. } if !data.is_empty() => {
-                                trace!("Incoming voice from {} ({} bytes)", from, data.len());
-                                if mixer_input_tx_clone.try_send((*from, data.to_vec())).is_err() {
-                                    trace!("Mixer input full, dropping packet from {}", from);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(Ok(StreamItem::BookEvents(book_events))) => {
-                        for event in book_events {
-                            debug!("Book event: {:?}", event);
-                        }
-                    }
-                    Some(Ok(StreamItem::MessageEvent(InMessage::ClientIds(msg)))) => {
-                        for part in msg.iter() {
-                            debug!("ClientIds response: uid={:?} client_id={}", part.client_uid, part.client_id.0);
-                        }
-                    }
-                    Some(Ok(StreamItem::MessageEvent(msg))) => {
-                        debug!("TS3 message event: {:?}", msg);
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => {
-                        error!("TS3 event error: {:?}", e);
-                        break;
-                    }
-                    None => {
-                        warn!("TS3 event stream ended");
-                        break;
-                    }
-                }
-            }
-        });
 
         // Spawn periodic routing snapshot updater
         let position_service = self.position_service.clone();
@@ -135,7 +86,10 @@ impl Ts3Client {
                 let mut uid_to_client_id = client_list_clone2.uid_to_client_id();
                 uid_to_client_id.retain(|uid, _| required_uids.contains(uid));
 
-                debug!("Routing snapshot built from {} TS3 client(s) with known UID", uid_to_client_id.len());
+                debug!(
+                    "Routing snapshot built from {} TS3 client(s) with known UID",
+                    uid_to_client_id.len()
+                );
 
                 let snapshot = RoutingSnapshot {
                     uid_to_client_id,
@@ -167,23 +121,53 @@ impl Ts3Client {
         let mut task_failure = None;
 
         loop {
+            // Recreate the event stream on every iteration so its mutable borrow of
+            // Connection ends before the audio branch calls send_audio.
+            let events = con.events().try_for_each(|item| {
+                match item {
+                    StreamItem::Audio(packet) => {
+                        let data = packet.data().data();
+                        match data {
+                            AudioData::S2CWhisper { from, data, .. } if !data.is_empty() => {
+                                trace!("Incoming whisper from {} ({} bytes)", from, data.len());
+                                if mixer_input_tx.try_send((*from, data.to_vec())).is_err() {
+                                    trace!("Mixer input full, dropping packet from {}", from);
+                                }
+                            }
+                            AudioData::S2C { from, data, .. } if !data.is_empty() => {
+                                trace!("Incoming voice from {} ({} bytes)", from, data.len());
+                                if mixer_input_tx.try_send((*from, data.to_vec())).is_err() {
+                                    trace!("Mixer input full, dropping packet from {}", from);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    StreamItem::BookEvents(book_events) => {
+                        for event in book_events {
+                            debug!("Book event: {:?}", event);
+                        }
+                    }
+                    StreamItem::MessageEvent(InMessage::ClientIds(msg)) => {
+                        for part in msg.iter() {
+                            debug!(
+                                "ClientIds response: uid={:?} client_id={}",
+                                part.client_uid, part.client_id.0
+                            );
+                        }
+                    }
+                    StreamItem::MessageEvent(msg) => {
+                        debug!("TS3 message event: {:?}", msg);
+                    }
+                    _ => {}
+                }
+                futures::future::ready(Ok(()))
+            });
+
             tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => {
                     info!("Shutdown signal received");
-                    break;
-                }
-                result = &mut event_task => {
-                    match result {
-                        Ok(()) => {
-                            error!("TS3 event task ended unexpectedly");
-                            task_failure = Some(anyhow::anyhow!("TS3 event task ended unexpectedly"));
-                        }
-                        Err(e) => {
-                            error!("TS3 event task failed: {:?}", e);
-                            task_failure = Some(anyhow::anyhow!("TS3 event task failed: {}", e));
-                        }
-                    }
                     break;
                 }
                 result = &mut routing_task => {
@@ -199,6 +183,19 @@ impl Ts3Client {
                     }
                     break;
                 }
+                result = events => {
+                    match result {
+                        Ok(()) => {
+                            error!("TS3 event stream ended");
+                            task_failure = Some(anyhow::anyhow!("TS3 event stream ended"));
+                        }
+                        Err(e) => {
+                            error!("TS3 event stream failed: {:?}", e);
+                            task_failure = Some(anyhow::anyhow!("TS3 event stream failed: {}", e));
+                        }
+                    }
+                    break;
+                }
                 Some((opus_data, recipients)) = async_rx.recv() => {
                     if !recipients.is_empty() {
                         let id = whisper_id.fetch_add(1, Ordering::Relaxed);
@@ -209,8 +206,7 @@ impl Ts3Client {
                             clients: recipients,
                             data: &opus_data,
                         });
-                        let mut con_guard = con.lock().await;
-                        if let Err(e) = con_guard.send_audio(packet) {
+                        if let Err(e) = con.send_audio(packet) {
                             trace!("Failed to send audio: {:?}", e);
                         } else {
                             trace!("Sent whisper ({} bytes)", opus_data.len());
@@ -224,19 +220,11 @@ impl Ts3Client {
         drop(mixer_input_tx);
         mixer.stop();
 
-        event_task.abort();
         routing_task.abort();
 
-        match Arc::try_unwrap(con) {
-            Ok(con) => {
-                let mut con = con.into_inner();
-                con.disconnect(DisconnectOptions::new())?;
-                info!("Disconnected cleanly");
-            }
-            Err(_) => {
-                warn!("Connection still has references, skipping graceful disconnect");
-            }
-        }
+        con.disconnect(DisconnectOptions::new())?;
+        con.events().for_each(|_| futures::future::ready(())).await;
+        info!("Disconnected cleanly");
 
         if let Some(e) = task_failure {
             return Err(e);
