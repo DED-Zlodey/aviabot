@@ -63,7 +63,6 @@ impl Speaker {
 struct AnnouncementTrack {
     frames: Vec<[i16; FRAME_SAMPLES]>,
     next_frame: usize,
-    agc: Agc,
     radio: RadioProcessor,
 }
 
@@ -72,15 +71,13 @@ impl AnnouncementTrack {
         Self {
             frames,
             next_frame: 0,
-            agc: Agc::default(),
             radio: RadioProcessor::default(),
         }
     }
 
     fn next_frame(&mut self) -> Option<[i16; FRAME_SAMPLES]> {
-        let mut frame = self.frames.get(self.next_frame).copied()?;
+        let frame = self.frames.get(self.next_frame).copied()?;
         self.next_frame += 1;
-        self.agc.process(&mut frame);
         Some(frame)
     }
 }
@@ -413,7 +410,6 @@ fn pump_announcement(
     output_tx: &Sender<MixerOutput>,
 ) {
     let effects_enabled = routing.map(|r| r.radio_effects_enabled).unwrap_or(false);
-    let output_gain = routing.map(|r| r.output_gain).unwrap_or(1.0);
     let country = playback.country;
     let (x, y, z) = (playback.x, playback.y, playback.z);
 
@@ -426,7 +422,6 @@ fn pump_announcement(
         z,
         routing,
         effects_enabled,
-        output_gain,
         encoder,
         output_tx,
     );
@@ -439,7 +434,6 @@ fn pump_announcement(
         z,
         routing,
         effects_enabled,
-        output_gain,
         encoder,
         output_tx,
     );
@@ -455,7 +449,6 @@ fn pump_announcement_track(
     z: f64,
     routing: Option<&RoutingSnapshot>,
     effects_enabled: bool,
-    output_gain: f32,
     encoder: &mut OpusEncoder,
     output_tx: &Sender<MixerOutput>,
 ) {
@@ -467,9 +460,10 @@ fn pump_announcement_track(
         Some(frame) => (frame, true),
         None => ([0i16; FRAME_SAMPLES], false),
     };
+    // Объявления сохраняют исходную громкость: AGC и output_gain к ним не применяются.
     let produced = track
         .radio
-        .process(&mut frame, had_audio, effects_enabled, output_gain);
+        .process(&mut frame, had_audio, effects_enabled, 1.0);
 
     if produced {
         let recipients = routing
@@ -747,6 +741,78 @@ mod tests {
             output_gain: 5.0,
             force_whisper_client_id: None,
         }
+    }
+
+    fn announcement_packet(output_gain: f32, effects_enabled: bool) -> Vec<u8> {
+        let mut routing = announcement_routing();
+        routing.output_gain = output_gain;
+        let frame = [1000i16; FRAME_SAMPLES];
+        let mut track = Some(AnnouncementTrack::new(vec![frame]));
+        let mut encoder = OpusEncoder::new().unwrap();
+        let (output_tx, output_rx) = crossbeam::channel::bounded(1);
+
+        pump_announcement_track(
+            &mut track,
+            AudioLocale::Ru,
+            101,
+            100.0,
+            100.0,
+            100.0,
+            Some(&routing),
+            effects_enabled,
+            &mut encoder,
+            &output_tx,
+        );
+
+        let (packet, recipients) = output_rx.try_recv().unwrap();
+        assert_eq!(recipients, vec![1, 3]);
+        packet
+    }
+
+    #[test]
+    fn announcement_frames_keep_original_amplitude() {
+        // Амплитуда выше noise gate AGC: на прежней реализации кадр был бы усилен.
+        let frame = [1000i16; FRAME_SAMPLES];
+        let mut track = AnnouncementTrack::new(vec![frame]);
+
+        assert_eq!(track.next_frame(), Some(frame));
+    }
+
+    #[test]
+    fn announcement_output_ignores_voice_output_gain() {
+        assert_eq!(announcement_packet(1.0, false), announcement_packet(5.0, false));
+    }
+
+    #[test]
+    fn announcement_keeps_radio_effects() {
+        assert_ne!(announcement_packet(5.0, false), announcement_packet(5.0, true));
+    }
+
+    #[test]
+    fn announcement_keeps_squelch_after_audio_ends() {
+        let routing = announcement_routing();
+        let frame = [1000i16; FRAME_SAMPLES];
+        let mut track = Some(AnnouncementTrack::new(vec![frame]));
+        let mut encoder = OpusEncoder::new().unwrap();
+        let (output_tx, output_rx) = crossbeam::channel::bounded(2);
+
+        for _ in 0..2 {
+            pump_announcement_track(
+                &mut track,
+                AudioLocale::Ru,
+                101,
+                100.0,
+                100.0,
+                100.0,
+                Some(&routing),
+                true,
+                &mut encoder,
+                &output_tx,
+            );
+        }
+
+        assert_eq!(output_rx.try_iter().count(), 2);
+        assert!(track.is_some());
     }
 
     #[test]
